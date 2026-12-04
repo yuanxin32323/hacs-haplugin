@@ -15,8 +15,6 @@ from .const import (
 )
 
 
-from datetime import datetime
-import pytz
 from homeassistant.util import dt as dt_util
 
 def _get_device_uid(config_entry: ConfigEntry) -> str:
@@ -54,7 +52,7 @@ class VipExpireTimeSensor(SensorEntity):
         timestamp = self.coordinator.data.get(ATTR_VIP_EXPIRE_TIME)
         if timestamp is not None:
             # 转换为带时区的datetime对象，使用Home Assistant的时区
-            dt = datetime.fromtimestamp(timestamp)
+            dt = dt_util.utc_from_timestamp(int(timestamp))
             # 添加时区信息，使用系统默认时区
             return dt_util.as_local(dt)
         return None

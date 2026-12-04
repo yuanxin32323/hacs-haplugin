@@ -1,14 +1,14 @@
 # Haplugin - 小度语音控制 Home Assistant
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![version](https://img.shields.io/badge/version-0.1.6-blue.svg)](https://github.com/yuanxin32323/hacs-haplugin/releases)
+[![version](https://img.shields.io/badge/version-0.1.10-blue.svg)](https://github.com/yuanxin32323/hacs-haplugin/releases)
 
 通过小度智能音箱语音控制 Home Assistant 设备的集成插件。
 
 ## ✨ 功能特点
 
 - 🎤 **语音控制**：通过小度音箱语音控制 HA 设备
-- 🔄 **实时同步**：设备状态实时同步到小度
+- 🔄 **实时同步**：会员有效时，自动上报所选设备的状态变化
 - 🔑 **多 Token 支持**：可添加多个 HaPlugin Token，分别同步不同账号或项目
 - 📱 **多设备支持**：支持灯光、开关、空调、风扇、窗帘、场景等
 - 🏨 **双版本支持**：支持家庭版和酒店版小度音箱
@@ -62,6 +62,8 @@
 
 如需接入多个账号或项目，可重复添加 Haplugin 集成并输入不同 Token。相同 Token 不能重复添加。
 
+每个 Token 按所属账号的会员信息独立判断。集成从原有 MQTT 命令主题 `ha2xiaodu/command/<openid>` 的 `initinfo` 消息读取会员类型和到期时间。免费、已到期或尚未收到有效会员信息的账号会暂停通过 HTTPS 和 MQTT 上报设备状态变化。开通或续费后，在线集成收到更新就会从下一次设备状态变化开始上报。如果本次通知发送失败，集成会在下次 MQTT 认证成功后重新获取会员信息。
+
 ### 3. 绑定小度
 
 按照网站说明，在小度 App 中绑定账号即可使用语音控制。
@@ -98,6 +100,10 @@ A: 确保设备已添加到同步列表，并在小度 App 中重新搜索设备
 A: 如果通过 HACS 安装，在 HACS 中更新即可。手动安装需重新下载替换文件。
 
 ## 📝 更新日志
+
+### v0.1.10
+
+- 设备状态变化仅在会员有效期内上报，到期自动暂停。后台开通或续费后通过 MQTT 自动恢复。
 
 ### v0.1.8
 

@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import datetime
+import time
 import aiohttp
 from typing import List, Optional
 import paho.mqtt.client as mqtt
@@ -18,6 +19,7 @@ from homeassistant.const import (
 from .const import *
 
 _LOGGER = logging.getLogger(__name__)
+_REPORTING_VIP_TYPES = frozenset({"plus", "pro", "private", "enterprise"})
 
 def _serialize_for_json(obj):
     """将对象转换为 JSON 可序列化的格式，处理 datetime 等特殊类型。"""
@@ -76,6 +78,8 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         self._reconnect_task = None
         self._reconnect_attempt = 0
         self._mqtt_client = None  # 直接使用Paho MQTT客户端
+        self._shutting_down = False
+        self._connect_task = None
         self._manual_disconnect = False  # 是否是手动断开连接
         
         # VIP相关信息
@@ -135,7 +139,8 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         )
         
         # 连接MQTT - 使用非阻塞方式
-        self.hass.async_create_task(self.async_connect())
+        self._shutting_down = False
+        self._connect_task = self.hass.async_create_task(self.async_connect())
         
         
         # 调用父类方法更新数据
@@ -146,9 +151,7 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         if self._queue_processor_task is None or self._queue_processor_task.done():
             self._processing = True
 
-            self._queue_processor_task = self.hass.async_create_background_task(
-                self._process_queue(), f"queue_processor_{self.username}"
-            )
+            self._queue_processor_task = self.hass.async_create_task(self._process_queue())
     
     async def _process_queue(self):
         """处理消息队列，发送HTTP请求。"""
@@ -158,19 +161,13 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
                     # 获取队列中的消息（等待直到有消息）
                     message = await self._message_queue.get()
                     
-                    # 如果队列停止处理，则退出
-                    if not self._processing:
-                        break
-                    
-                    # 构建API URL
-                    api_url = f"{self.web_url.rstrip('/')}{CONST_POST_CHANGE_STATE_URL}"
-                    
-                    # 发送HTTP POST请求
-                    await self._post_data(api_url, message)
-                    
-                    # 标记任务完成
-                    self._message_queue.task_done()
-                    
+                    try:
+                        if self._processing and self._state_reporting_enabled():
+                            api_url = f"{self.web_url.rstrip('/')}{CONST_POST_CHANGE_STATE_URL}"
+                            await self._post_data(api_url, message)
+                    finally:
+                        self._message_queue.task_done()
+
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
@@ -183,6 +180,8 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
     
     async def async_connect(self):
         """连接到MQTT服务器。"""
+        if self._shutting_down:
+            return False
         _LOGGER.info("正在连接到MQTT服务器 %s:%s (尝试 %s)", 
                     self.mqtt_url, self.mqtt_port, self._reconnect_attempt + 1)
         
@@ -191,16 +190,17 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         
         # 创建全新的MQTT客户端实例，避免复用旧实例
         if self._mqtt_client:
+            old_client = self._mqtt_client
+            self._mqtt_client = None
             try:
-                self._mqtt_client.loop_stop()
-                self._mqtt_client.disconnect()
+                await self.hass.async_add_executor_job(self._stop_client, old_client)
             except Exception:
                 pass
-            self._mqtt_client = None
             
         # 创建一个新的客户端ID，避免会话冲突
         self.client_id = f"ha-mqtt-sync-{id(self)}-{datetime.datetime.now().timestamp()}"
         self._mqtt_client = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
             client_id=self.client_id,
             clean_session=True,  # 使用干净会话，避免旧会话问题
             protocol=mqtt.MQTTv311  # 使用MQTT v3.1.1协议
@@ -257,12 +257,12 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
             _LOGGER.error("MQTT连接失败: %s", str(e))
             raise
     
-    def _on_connect(self, client, userdata, flags, rc):
+    def _on_connect(self, client, userdata, flags, rc, properties=None):
         """MQTT连接成功回调。"""
         if rc == 0:
             _LOGGER.info("已连接到MQTT服务器 %s:%s (返回码: %s, 已清除会话: %s)", 
                         self.mqtt_url, self.mqtt_port, rc, 
-                        flags.get("session present", False))
+                        getattr(flags, "session_present", False))
             
             # 订阅命令主题
             self._mqtt_client.subscribe(f'{MQTT_COMMAND_TOPIC}/{self.username}')
@@ -299,7 +299,7 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
                 self.hass.loop
             )
     
-    def _on_disconnect(self, client, userdata, rc):
+    def _on_disconnect(self, client, userdata, flags, rc, properties=None):
         """MQTT断开连接回调。"""
         if self._manual_disconnect and rc == 0:
             # 正常手动断开连接
@@ -339,31 +339,25 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
                     _LOGGER.warning("收到的消息不是JSON对象，已丢弃: %s", payload_str)
                     return
                 
-                # 处理消息内容
+                if topic != f"{MQTT_COMMAND_TOPIC}/{self.username}":
+                    return
+
                 cmd_type = payload_json.get('type')
-                if cmd_type:
-                    # 根据消息类型处理
-                    if cmd_type == 'syncentity':
-                        # 同步实体列表
-                        asyncio.run_coroutine_threadsafe(
-                            self._sync_device_entities_async(self.entities),
-                            self.hass.loop
-                        )
-                    elif cmd_type == 'callservice':
-                        # 调用服务
-                        asyncio.run_coroutine_threadsafe(
-                            self._call_service_async(payload_json),
-                            self.hass.loop
-                        )
-                    elif cmd_type == 'initinfo':
-                        # 处理初始化信息，包括VIP信息
-                        _LOGGER.info("收到初始化信息")
-                        self._process_initinfo_message(payload_json)
-                        # 更新数据并通知监听器
-                        asyncio.run_coroutine_threadsafe(
-                            self._update_data_after_initinfo(),
-                            self.hass.loop
-                        )
+                if cmd_type == 'initinfo':
+                    asyncio.run_coroutine_threadsafe(
+                        self._process_initinfo_message(client, payload_json),
+                        self.hass.loop
+                    )
+                elif cmd_type == 'syncentity':
+                    asyncio.run_coroutine_threadsafe(
+                        self._sync_device_entities_async(self.entities),
+                        self.hass.loop
+                    )
+                elif cmd_type == 'callservice':
+                    asyncio.run_coroutine_threadsafe(
+                        self._call_service_async(payload_json),
+                        self.hass.loop
+                    )
             except json.JSONDecodeError:
                 _LOGGER.warning("收到的消息不是有效的JSON，已丢弃: %s", payload_str)
                 return
@@ -371,7 +365,8 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         except Exception as e:
             _LOGGER.error("处理MQTT消息时出错: %s", str(e))
     
-    async def _add_to_queue(self, state: State):
+    @callback
+    def _add_to_queue(self, state: State):
         """接收状态变化，使用防抖后同时推送到云端和小程序。"""
         try:
             if isinstance(state, State):
@@ -402,26 +397,17 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         try:
             # 等待防抖延迟
             await asyncio.sleep(self._mqtt_debounce_delay)
-            
-            # 检查是否在启动缓冲期内
+            state_data = self._pending_mqtt_publishes.pop(entity_id, None)
+            self._debounce_timers.pop(entity_id, None)
+            if not state_data or not self._state_reporting_enabled():
+                return
+
             if self._startup_time:
-                import time
                 elapsed = time.time() - self._startup_time
                 if elapsed < self._startup_grace_period:
                     _LOGGER.debug("启动缓冲期内，跳过推送 (已过 %.1f 秒)", elapsed)
-                    # 清理待推送状态
-                    self._pending_mqtt_publishes.pop(entity_id, None)
-                    self._debounce_timers.pop(entity_id, None)
                     return
-            
-            # 获取最新的待推送状态
-            state_data = self._pending_mqtt_publishes.pop(entity_id, None)
-            if not state_data:
-                return
-            
-            # 清理定时器引用
-            self._debounce_timers.pop(entity_id, None)
-            
+
             # 1. POST 到云端
             post_device_data = {
                 'type': 'state_changed',
@@ -434,11 +420,12 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
             if self._message_queue.full():
                 try:
                     self._message_queue.get_nowait()
+                    self._message_queue.task_done()
                     _LOGGER.warning("队列已满，丢弃最旧的消息")
                 except asyncio.QueueEmpty:
                     pass
             
-            await self._message_queue.put(post_device_data)
+            self._message_queue.put_nowait(post_device_data)
             _LOGGER.debug("防抖后加入HTTP队列: %s", entity_id)
             
             # 确保队列处理器在运行
@@ -446,7 +433,7 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
                 self._start_queue_processor()
             
             # 2. MQTT 推送到小程序
-            if self._mqtt_client and self._connected:
+            if self._mqtt_client and self._connected and self._state_reporting_enabled():
                 mqtt_message = {
                     'type': 'state_changed',
                     'data': state_data
@@ -454,13 +441,8 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
                 
                 topic = f"{MQTT_REPORT_TOPIC}/{self.username}"
                 
-                await self.hass.async_add_executor_job(
-                    self._mqtt_client.publish,
-                    topic,
-                    json.dumps(mqtt_message),
-                    0,  # QoS
-                    False  # retain
-                )
+                # Paho 的网络线程发送报文，在 HA 循环中完成资格检查和提交。
+                self._mqtt_client.publish(topic, json.dumps(mqtt_message), qos=0, retain=False)
                 _LOGGER.debug("防抖后MQTT推送完成: %s", entity_id)
             
         except asyncio.CancelledError:
@@ -470,10 +452,11 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
     
     async def _handle_connection_success(self):
         """处理连接成功。"""
+        if self._shutting_down:
+            return
         _LOGGER.info("MQTT连接成功处理")
         
         # 记录启动时间，开始缓冲期
-        import time
         self._startup_time = time.time()
         _LOGGER.info("开始 %s 秒的启动缓冲期，期间不推送MQTT消息", self._startup_grace_period)
         
@@ -493,6 +476,8 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
     
     async def _handle_connection_failure(self):
         """处理连接失败。"""
+        if self._shutting_down:
+            return
         _LOGGER.error("无法连接到MQTT服务器 %s:%s (尝试次数: %s)", 
                      self.mqtt_url, self.mqtt_port, self._reconnect_attempt)
         
@@ -550,8 +535,25 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
     
     async def async_disconnect(self):
         """断开与MQTT服务器的连接。"""
-        # 设置手动断开标志
+        # 设置手动断开标志，阻止旧回调和防抖任务重新产生工作
         self._manual_disconnect = True
+        self._shutting_down = True
+        lifecycle_tasks = [task for task in (self._connect_task, self._reconnect_task)
+                           if task is not None and not task.done() and task is not asyncio.current_task()]
+        for task in lifecycle_tasks:
+            task.cancel()
+        self._connect_task = None
+        self._reconnect_task = None
+        if lifecycle_tasks:
+            await asyncio.gather(*lifecycle_tasks, return_exceptions=True)
+        debounce_tasks = list(self._debounce_timers.values())
+        for task in debounce_tasks:
+            if not task.done():
+                task.cancel()
+        self._debounce_timers.clear()
+        self._pending_mqtt_publishes.clear()
+        if debounce_tasks:
+            await asyncio.gather(*debounce_tasks, return_exceptions=True)
         
         # 停止消息处理
         self._processing = False
@@ -584,9 +586,10 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
                 except Exception:
                     pass
                 
-                # 关闭客户端
-                self._mqtt_client.loop_stop()
-                await self.hass.async_add_executor_job(self._mqtt_client.disconnect)
+                # loop_stop 会 join Paho 网络线程，必须放到执行器，避免阻塞 HA 事件循环
+                client = self._mqtt_client
+                self._mqtt_client = None
+                await self.hass.async_add_executor_job(self._stop_client, client)
             except Exception as e:
                 _LOGGER.error("断开MQTT连接时出错: %s", str(e))
             self._mqtt_client = None
@@ -595,32 +598,68 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         self._connected = False
         
         # 取消重连任务
-        if self._reconnect_task:
-            self._reconnect_task.cancel()
-            self._reconnect_task = None
+        self._reconnect_task = None
         
         self.async_set_updated_data(await self._async_update_data())
         
         _LOGGER.info("已断开与MQTT服务器的连接")
     
-    def _process_initinfo_message(self, payload_json):
-        """处理初始化信息消息，提取VIP相关数据。"""
+    @staticmethod
+    def _stop_client(client):
+        """在线程池中停止并断开 Paho 客户端，避免阻塞 HA 事件循环。"""
         try:
-            data = payload_json.get('data', {})
-            vip_info = data.get('vip', {})
-            
-            if vip_info:
-                self._vip_type = vip_info.get('vip_type')
-                self._vip_expire_time = vip_info.get('vip_time')
-                _LOGGER.info("更新VIP信息: 类型=%s, 到期时间=%s", 
-                            self._vip_type, self._vip_expire_time)
-        except Exception as e:
-            _LOGGER.error("处理初始化信息时出错: %s", str(e))
-    
-    async def _update_data_after_initinfo(self):
-        """在接收到初始化信息后更新数据。"""
+            client.loop_stop()
+        finally:
+            client.disconnect()
+
+    def _state_reporting_enabled(self) -> bool:
+        """会员未确认、等级不符或已到期时均不允许上报设备状态。"""
+        return (
+            not self._shutting_down
+            and self._vip_type in _REPORTING_VIP_TYPES
+            and self._vip_expire_time is not None
+            and self._vip_expire_time > time.time()
+        )
+
+    async def _process_initinfo_message(self, client, payload_json):
+        """在 HA 事件循环更新会员资格和待上报的状态。"""
+        if self._shutting_down or client is not self._mqtt_client:
+            return
+
+        was_enabled = self._state_reporting_enabled()
+        data = payload_json.get("data")
+        vip = data.get("vip") if isinstance(data, dict) else None
+        if not isinstance(vip, dict):
+            vip = {}
+
+        vip_type = vip.get("vip_type")
+        self._vip_type = vip_type if isinstance(vip_type, str) else None
+        expiry = vip.get("vip_time")
+        self._vip_expire_time = None
+        if type(expiry) is int or (isinstance(expiry, str) and expiry.isascii() and expiry.isdecimal()):
+            try:
+                timestamp = int(expiry)
+                # 到期时间也会用作 HA 时间戳传感器的状态。
+                datetime.datetime.fromtimestamp(timestamp)
+                self._vip_expire_time = timestamp
+            except (ValueError, OverflowError, OSError):
+                pass
+
+        enabled = self._state_reporting_enabled()
+        if not was_enabled or not enabled:
+            # 权益中断时丢弃旧状态，即使续费消息先于队列消费者也不会补发。
+            for task in self._debounce_timers.values():
+                task.cancel()
+            self._debounce_timers.clear()
+            self._pending_mqtt_publishes.clear()
+            while not self._message_queue.empty():
+                self._message_queue.get_nowait()
+                self._message_queue.task_done()
+
+        _LOGGER.info("更新 VIP 信息，类型=%s，到期时间=%s，设备状态上报=%s",
+                     self._vip_type, self._vip_expire_time, enabled)
         self.async_set_updated_data(await self._async_update_data())
-    
+
     async def async_shutdown(self, event=None):
         """当Home Assistant停止时关闭。"""
         # 移除事件监听器
@@ -648,17 +687,13 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         entity_id = event.data.get("entity_id")
         
         # 检查是否为我们要监听的实体
-        if entity_id in self.entities:
+        if self._state_reporting_enabled() and entity_id in self.entities:
             new_state = event.data.get("new_state")
             
             # 如果状态变化不为None
             if new_state is not None:
-                # 使用run_coroutine_threadsafe在同步上下文中调用异步方法
-                asyncio.run_coroutine_threadsafe(
-                    self._add_to_queue(new_state),
-                    self.hass.loop
-                )
-    
+                self._add_to_queue(new_state)
+
     async def _sync_device_entities_async(self, entities: list[str]):
         """同步设备实体列表到Web服务器。"""
         if isinstance(entities, list):
@@ -690,19 +725,29 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         s_data = data.get('service_data')
         entity_id = data.get('entity_id')
         
-        if not entity_id:
-            _LOGGER.error("调用服务缺少entity_id参数")
+        if not isinstance(entity_id, str) or entity_id not in self.entities:
+            _LOGGER.warning("拒绝控制未授权实体: %s", entity_id)
+            return
+        if not isinstance(service, str) or service not in {
+            "turn_on", "turn_off", "toggle", "open_cover", "close_cover", "stop_cover",
+            "set_cover_position", "set_temperature", "set_hvac_mode", "set_fan_mode",
+            "set_percentage", "set_preset_mode", "press", "trigger",
+        }:
+            _LOGGER.warning("拒绝不支持的服务: %s", service)
             return
 
         domain = entity_id.split('.')[0]
-        if not s_data:
-            s_data = {
-                'entity_id': entity_id
-            }
-        if isinstance(s_data, dict):
-            s_data['entity_id'] = entity_id
+        allowed_keys = {
+            "brightness": "brightness", "brightness_pct": "brightness_pct", "color_temp": "color_temp",
+            "color_temp_kelvin": "color_temp_kelvin", "rgb_color": "rgb_color", "position": "position",
+            "temperature": "temperature", "target_temp_high": "target_temp_high", "target_temp_low": "target_temp_low",
+            "hvac_mode": "hvac_mode", "fan_mode": "fan_mode", "percentage": "percentage", "preset_mode": "preset_mode",
+        }
+        source_data = s_data if isinstance(s_data, dict) else {}
+        s_data = {key: source_data[key] for key in allowed_keys if key in source_data}
+        s_data['entity_id'] = entity_id
 
-        _LOGGER.debug(f'调用服务数据:{s_data},{service}')
+        _LOGGER.debug("调用 Home Assistant 服务: domain=%s service=%s entity=%s", domain, service, entity_id)
         await self.hass.services.async_call(
             domain=domain, service=service, service_data=s_data, blocking=False
         )

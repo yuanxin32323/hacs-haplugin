@@ -8,5 +8,5 @@
   "integration_type": "device",
   "iot_class": "cloud_push",
   "requirements": ["paho-mqtt==2.1.0"],
-  "version": "0.1.12"
+  "version": "0.1.10"
 }

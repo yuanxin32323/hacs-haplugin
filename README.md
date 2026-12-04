@@ -1,7 +1,7 @@
 # Haplugin - 小度语音控制 Home Assistant
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![version](https://img.shields.io/badge/version-0.1.10-blue.svg)](https://github.com/yuanxin32323/hacs-haplugin/releases)
+[![version](https://img.shields.io/badge/version-0.1.11-blue.svg)](https://github.com/yuanxin32323/hacs-haplugin/releases)
 
 通过小度智能音箱语音控制 Home Assistant 设备的集成插件。
 
@@ -101,28 +101,43 @@ A: 如果通过 HACS 安装，在 HACS 中更新即可。手动安装需重新�
 
 ## 📝 更新日志
 
-### v0.1.10
+### v0.1.11 · 2026-12-05
 
-- 设备状态变化仅在会员有效期内上报，到期自动暂停。后台开通或续费后通过 MQTT 自动恢复。
+- 修复 MQTT 重连后 30 秒内的设备状态漏报。缓冲期间，每台设备只保留最新状态。缓冲结束时，会员仍有效才会上报。[发布说明](https://github.com/yuanxin32323/hacs-haplugin/releases/tag/v0.1.11)
 
-### v0.1.8
+### v0.1.10 · 2026-12-04
 
-- 新增 HaPlugin 集成图标，优化 HACS 和集成包展示识别
+- 会员有效时，集成通过 HTTPS 和 MQTT 上报所选设备的状态变化。免费、会员到期或尚未收到有效会员信息时，上报暂停。设备清单同步和已授权的设备控制仍可使用。
+- 开通或续费后，支持会员变更通知的服务端会通过 MQTT 告知在线集成。集成收到有效会员信息后，从下一次设备状态变化起恢复上报。重新连接时也会获取会员信息。
+- 改进了 MQTT 重连和集成卸载时的连接清理，加强了设备控制参数校验，并修复了会员到期时间传感器的时区显示。[发布说明](https://github.com/yuanxin32323/hacs-haplugin/releases/tag/v0.1.10)
 
-### v0.1.7
+### v0.1.8 · 2026-06-01
 
-- 设备同步改为全部由用户手动选择，不再提供按类型全选同步
+- 新增 HaPlugin 图标，方便在 HACS 和 Home Assistant 中识别集成。[发布说明](https://github.com/yuanxin32323/hacs-haplugin/releases/tag/v0.1.8)
 
-### v0.1.6
+### v0.1.7 · 2026-06-01
+
+- 同步设备改为逐个勾选。编辑设备时会保留之前已选、但在当前列表中暂未显示的设备。
+- 修复 Home Assistant 停止时因重复移除监听器而产生的错误日志。[发布说明](https://github.com/yuanxin32323/hacs-haplugin/releases/tag/v0.1.7)
+
+### v0.1.6 · 2026-05-25
 
 - Token 支持携带脱敏手机号，用于区分多个账号配置项
-- 配置项标题优先显示脱敏手机号，减少多 Token 场景下的识别成本
+- 配置项标题优先显示脱敏手机号，减少多 Token 场景下的识别成本。[版本标签](https://github.com/yuanxin32323/hacs-haplugin/tree/v0.1.6)
 
 ### v0.1.5
 
 - 支持添加多个 Token，每个 Token 对应独立配置项
 - 阻止重复添加相同 Token
 - 收紧旧实体迁移范围，避免多个配置项之间互相影响
+
+### v0.1.3 · 2026-01-09
+
+- MQTT 连接后增加 30 秒启动缓冲。同一设备在 0.5 秒内连续变化时，合并上报最后一次状态。[版本标签](https://github.com/yuanxin32323/hacs-haplugin/tree/v0.1.3)
+
+### v0.1.2 · 2026-01-04
+
+- 修复编辑同步设备时，原先已选设备没有自动勾选的问题。[版本标签](https://github.com/yuanxin32323/hacs-haplugin/tree/v0.1.2)
 
 ### v0.1.1
 

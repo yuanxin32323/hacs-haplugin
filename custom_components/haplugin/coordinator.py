@@ -94,7 +94,7 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         self._messages_failed = 0
         
         # MQTT推送防抖相关
-        self._startup_grace_period = 30  # MQTT 连接后合并设备状态的时长（秒）
+        self._startup_grace_period = 30  # 每次 MQTT 连接成功后丢弃状态变化的时长（秒）
         self._startup_time = None  # 最近一次连接成功的单调时钟时间
         self._pending_mqtt_publishes = {}  # 待推送的实体状态 {entity_id: state_data}
         self._debounce_timers = {}  # 防抖定时器 {entity_id: task}
@@ -368,6 +368,9 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
     @callback
     def _add_to_queue(self, state: State):
         """接收状态变化，使用防抖后同时推送到云端和小程序。"""
+        if self._startup_time is not None and self.hass.loop.time() < self._startup_time + self._startup_grace_period:
+            return
+
         try:
             if isinstance(state, State):
                 # 序列化状态数据
@@ -397,12 +400,6 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         try:
             # 等待防抖延迟
             await asyncio.sleep(self._mqtt_debounce_delay)
-            # 缓冲期内保留每个实体的最新变化；再次重连时按新的截止时间等待。
-            while self._startup_time is not None:
-                remaining = self._startup_time + self._startup_grace_period - self.hass.loop.time()
-                if remaining <= 0:
-                    break
-                await asyncio.sleep(remaining)
 
             state_data = self._pending_mqtt_publishes.pop(entity_id, None)
             self._debounce_timers.pop(entity_id, None)
@@ -459,7 +456,12 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         
         # 记录启动时间，开始缓冲期
         self._startup_time = self.hass.loop.time()
-        _LOGGER.info("开始 %s 秒的连接缓冲期，期间保留每个实体的最新状态", self._startup_grace_period)
+        # 结束上次连接留下的防抖任务，避免它在本次静默期内发出状态。
+        for task in self._debounce_timers.values():
+            task.cancel()
+        self._debounce_timers.clear()
+        self._pending_mqtt_publishes.clear()
+        _LOGGER.info("MQTT 连接后的前 %s 秒丢弃设备状态变化", self._startup_grace_period)
         
         # 更新连接状态
         self._connected = True

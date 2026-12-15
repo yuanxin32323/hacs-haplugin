@@ -1,14 +1,14 @@
 # Haplugin - 小度语音控制 Home Assistant
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![version](https://img.shields.io/badge/version-0.1.10-blue.svg)](https://github.com/yuanxin32323/hacs-haplugin/releases)
+[![version](https://img.shields.io/badge/version-0.1.11-blue.svg)](https://github.com/yuanxin32323/hacs-haplugin/releases)
 
 通过小度智能音箱语音控制 Home Assistant 设备的集成插件。
 
 ## ✨ 功能特点
 
 - 🎤 **语音控制**：通过小度音箱语音控制 HA 设备
-- 🔄 **实时同步**：会员有效时，自动上报所选设备的状态变化
+- 🔄 **实时同步**：MQTT 在线且会员有效时，自动上报所选设备的状态变化
 - 🔑 **多 Token 支持**：可添加多个 HaPlugin Token，分别同步不同账号或项目
 - 📱 **多设备支持**：支持灯光、开关、空调、风扇、窗帘、场景等
 - 🏨 **双版本支持**：支持家庭版和酒店版小度音箱
@@ -64,7 +64,9 @@
 
 每个 Token 按所属账号的会员信息独立判断。集成从原有 MQTT 命令主题 `ha2xiaodu/command/<openid>` 的 `initinfo` 消息读取会员类型和到期时间。免费、已到期或尚未收到有效会员信息的账号会暂停通过 HTTPS 和 MQTT 上报设备状态变化。开通或续费后，在线集成收到更新就会从下一次设备状态变化开始上报。如果本次通知发送失败，集成会在下次 MQTT 认证成功后重新获取会员信息。
 
-MQTT 首次连接或重连成功后的前 30 秒内，集成直接丢弃设备状态变化，不会补发。30 秒后，会员仍有效时，集成只上报此后发生的新变化。这条规则同时适用于 HTTPS 和 MQTT 上报。
+MQTT 尚未连接、认证失败或断开时，集成暂停通过 HTTPS 和 MQTT 上报设备状态。断线时会丢弃正在防抖和队列中尚未发送的状态，重连后不会补发。设备清单同步不受这条规则影响。
+
+首次连接或重连成功后仍保留 30 秒缓冲期。集成在防抖结束时检查时间，缓冲期内的状态直接丢弃，满 30 秒后会员有效的设备状态变化可以正常上报。
 
 ### 3. 绑定小度
 
@@ -102,6 +104,11 @@ A: 确保设备已添加到同步列表，并在小度 App 中重新搜索设备
 A: 如果通过 HACS 安装，在 HACS 中更新即可。手动安装需重新下载替换文件。
 
 ## 📝 更新日志
+
+### v0.1.11 · 2026-12-16
+
+- 修复 MQTT 断开后仍可能通过 HTTPS 持续上报设备状态的问题。MQTT 未连接、认证失败或断开时，暂停状态上报。
+- 断线时丢弃等待合并或排队发送的状态，重连后不补发。保留连接成功后的 30 秒缓冲期，设备清单同步不受影响。[发布说明](https://github.com/yuanxin32323/hacs-haplugin/releases/tag/v0.1.11)
 
 ### v0.1.10 · 2026-12-04
 

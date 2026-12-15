@@ -191,6 +191,8 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         # 创建全新的MQTT客户端实例，避免复用旧实例
         if self._mqtt_client:
             old_client = self._mqtt_client
+            self._connected = False
+            self._discard_pending_state_reports()
             self._mqtt_client = None
             try:
                 await self.hass.async_add_executor_job(self._stop_client, old_client)
@@ -301,6 +303,10 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
     
     def _on_disconnect(self, client, userdata, flags, rc, properties=None):
         """MQTT断开连接回调。"""
+        if client is not self._mqtt_client:
+            return
+        # Paho 可能在回调返回后才更新连接状态，先阻止 HA 继续提交状态。
+        self._connected = False
         if self._manual_disconnect and rc == 0:
             # 正常手动断开连接
             _LOGGER.info("已手动断开与MQTT服务器的连接")
@@ -433,7 +439,7 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
                 self._start_queue_processor()
             
             # 2. MQTT 推送到小程序
-            if self._mqtt_client and self._connected and self._state_reporting_enabled():
+            if self._state_reporting_enabled():
                 mqtt_message = {
                     'type': 'state_changed',
                     'data': state_data
@@ -481,11 +487,12 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         _LOGGER.error("无法连接到MQTT服务器 %s:%s (尝试次数: %s)", 
                      self.mqtt_url, self.mqtt_port, self._reconnect_attempt)
         
-        # 更新连接状态
+        # 旧连接中待发送的状态不能留到重连后补发。
         self._connected = False
-        
+        self._discard_pending_state_reports()
+
         self.async_set_updated_data(await self._async_update_data())
-        
+
         # 发送断连信号
         async_dispatcher_send(self.hass, SIGNAL_MQTT_DISCONNECTED)
         
@@ -546,12 +553,7 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         self._reconnect_task = None
         if lifecycle_tasks:
             await asyncio.gather(*lifecycle_tasks, return_exceptions=True)
-        debounce_tasks = list(self._debounce_timers.values())
-        for task in debounce_tasks:
-            if not task.done():
-                task.cancel()
-        self._debounce_timers.clear()
-        self._pending_mqtt_publishes.clear()
+        debounce_tasks = self._discard_pending_state_reports()
         if debounce_tasks:
             await asyncio.gather(*debounce_tasks, return_exceptions=True)
         
@@ -612,10 +614,25 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         finally:
             client.disconnect()
 
+    def _discard_pending_state_reports(self) -> list[asyncio.Task]:
+        """在 HA 事件循环中取消防抖任务并丢弃尚未发送的状态。"""
+        tasks = list(self._debounce_timers.values())
+        for task in tasks:
+            task.cancel()
+        self._debounce_timers.clear()
+        self._pending_mqtt_publishes.clear()
+        while not self._message_queue.empty():
+            self._message_queue.get_nowait()
+            self._message_queue.task_done()
+        return tasks
+
     def _state_reporting_enabled(self) -> bool:
-        """会员未确认、等级不符或已到期时均不允许上报设备状态。"""
+        """接收事件、防抖结束和 HTTP 出队时均要求 MQTT 在线且会员有效。"""
         return (
             not self._shutting_down
+            and self._connected
+            and self._mqtt_client is not None
+            and self._mqtt_client.is_connected()
             and self._vip_type in _REPORTING_VIP_TYPES
             and self._vip_expire_time is not None
             and self._vip_expire_time > time.time()
@@ -648,13 +665,7 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         enabled = self._state_reporting_enabled()
         if not was_enabled or not enabled:
             # 权益中断时丢弃旧状态，即使续费消息先于队列消费者也不会补发。
-            for task in self._debounce_timers.values():
-                task.cancel()
-            self._debounce_timers.clear()
-            self._pending_mqtt_publishes.clear()
-            while not self._message_queue.empty():
-                self._message_queue.get_nowait()
-                self._message_queue.task_done()
+            self._discard_pending_state_reports()
 
         _LOGGER.info("更新 VIP 信息，类型=%s，到期时间=%s，设备状态上报=%s",
                      self._vip_type, self._vip_expire_time, enabled)
@@ -687,7 +698,7 @@ class MqttSyncCoordinator(DataUpdateCoordinator):
         entity_id = event.data.get("entity_id")
         
         # 检查是否为我们要监听的实体
-        if self._state_reporting_enabled() and entity_id in self.entities:
+        if entity_id in self.entities and self._state_reporting_enabled():
             new_state = event.data.get("new_state")
             
             # 如果状态变化不为None
